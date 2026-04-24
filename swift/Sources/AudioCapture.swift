@@ -27,6 +27,52 @@ func computePeakLevel(in channelData: UnsafePointer<UnsafeMutablePointer<Float>>
     return peak
 }
 
+// MARK: - Meter Emitter
+
+/// Throttle interval between meter lines on stdout (50 ms = 20 Hz).
+private let kMeterIntervalNanos: UInt64 = 50_000_000
+
+/// Aggregates per-buffer peak levels from mic + system capture and emits
+/// `[METER] sys=<float> mic=<float>` lines on stdout, throttled to ~20 Hz.
+/// Stdout is full block-buffered when piped, so each line is flushed explicitly.
+final class MeterEmitter {
+    static let shared = MeterEmitter()
+    private var lock = os_unfair_lock_s()
+    private var micPeak: Float = 0
+    private var sysPeak: Float = 0
+    private var lastEmit: UInt64 = 0
+    private var micEnabled = false
+    private var sysEnabled = false
+
+    func enableMic()    { os_unfair_lock_lock(&lock); micEnabled = true;  os_unfair_lock_unlock(&lock) }
+    func enableSystem() { os_unfair_lock_lock(&lock); sysEnabled = true;  os_unfair_lock_unlock(&lock) }
+
+    func updateMic(_ peak: Float)    { update(mic: peak, sys: nil) }
+    func updateSystem(_ peak: Float) { update(mic: nil,  sys: peak) }
+
+    private func update(mic: Float?, sys: Float?) {
+        os_unfair_lock_lock(&lock)
+        if let m = mic, m > micPeak { micPeak = m }
+        if let s = sys, s > sysPeak { sysPeak = s }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if now &- lastEmit < kMeterIntervalNanos {
+            os_unfair_lock_unlock(&lock); return
+        }
+        lastEmit = now
+        let m = micPeak; let s = sysPeak
+        let me = micEnabled; let se = sysEnabled
+        micPeak = 0; sysPeak = 0
+        os_unfair_lock_unlock(&lock)
+
+        var parts: [String] = ["[METER]"]
+        if se { parts.append(String(format: "sys=%.5f", s)) }
+        if me { parts.append(String(format: "mic=%.5f", m)) }
+        let line = parts.joined(separator: " ") + "\n"
+        fputs(line, stdout)
+        fflush(stdout)
+    }
+}
+
 // MARK: - Mic Capture via AVAudioEngine
 
 class MicCapture {
@@ -104,11 +150,13 @@ class MicCapture {
                 }
             }
             // Track peak level for silence timeout (muted mic = silence)
-            if !muted, let channelData = buffer.floatChannelData {
-                let peak = computePeakLevel(in: channelData,
+            // and feed the meter emitter so the bar reflects the mic input.
+            if let channelData = buffer.floatChannelData {
+                let peak = muted ? 0 : computePeakLevel(in: channelData,
                                      channels: Int(buffer.format.channelCount),
                                      frames: Int(buffer.frameLength))
-                if peak > kMicLoudThreshold {
+                MeterEmitter.shared.updateMic(peak)
+                if !muted && peak > kMicLoudThreshold {
                     os_unfair_lock_lock(&self._lastLoudTimeLock)
                     self._lastLoudTime = DispatchTime.now().uptimeNanoseconds
                     os_unfair_lock_unlock(&self._lastLoudTimeLock)
@@ -117,6 +165,7 @@ class MicCapture {
             try? self.audioFile?.write(from: buffer)
         }
         try engine.start()
+        MeterEmitter.shared.enableMic()
         fputs("Recording microphone audio to \(outputPath)...\n", stderr)
     }
 
@@ -297,6 +346,7 @@ class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, SCContentS
 
         try await stream.startCapture()
         self.stream = stream
+        MeterEmitter.shared.enableSystem()
 
         fputs("Recording system audio to \(outputPath)... Press Ctrl+C to stop.\n", stderr)
 
@@ -392,6 +442,9 @@ class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate, SCContentS
             computePeakLevel(in: $0, channels: Int(sampleFormat.channelCount), frames: Int(frameCount))
         } ?? 0.0
         if bufferPeak > self.peakLevel { self.peakLevel = bufferPeak }
+
+        // Feed the live meter (throttled internally).
+        MeterEmitter.shared.updateSystem(bufferPeak)
 
         // Update last loud time for silence timeout
         if bufferPeak > kSystemLoudThreshold {

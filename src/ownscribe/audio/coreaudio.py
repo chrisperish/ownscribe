@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import platform
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import urllib.request
 from pathlib import Path
 
 import click
 
 from ownscribe.audio.base import AudioRecorder
+
+# Parses meter lines emitted on stdout by the Swift helper. Either or both of
+# the sys/mic fields may be missing depending on which sources are enabled.
+_METER_RE = re.compile(r"\[METER\](?:\s+sys=([\d.]+))?(?:\s+mic=([\d.]+))?")
 
 # Timeouts for graceful shutdown of the Swift helper.
 # SIGINT triggers track merging (system + mic) which can take a while for long recordings.
@@ -87,6 +93,13 @@ class CoreAudioRecorder(AudioRecorder):
         self._silence_warning: bool = False
         self._silence_timed_out: bool = False
         self._muted: bool = False
+        # Live audio levels parsed from the Swift helper's stdout meter stream.
+        self._mic_level: float = 0.0
+        self._system_level: float = 0.0
+        self._level_lock = threading.Lock()
+        self._stdout_thread: threading.Thread | None = None
+        self._has_mic: bool = bool(self._mic or self._mic_device)
+        self._has_system: bool = True
 
     def is_available(self) -> bool:
         return self._binary is not None
@@ -109,6 +122,45 @@ class CoreAudioRecorder(AudioRecorder):
             stderr=subprocess.PIPE,
             process_group=0,
         )
+        self._stdout_thread = threading.Thread(
+            target=self._read_stdout, name="ownscribe-meter", daemon=True
+        )
+        self._stdout_thread.start()
+
+    def _read_stdout(self) -> None:
+        """Background reader: parse `[METER]` lines into thread-safe level fields."""
+        proc = self._process
+        if proc is None or proc.stdout is None:
+            return
+        for raw in proc.stdout:
+            line = raw.decode("utf-8", errors="replace").rstrip("\n")
+            m = _METER_RE.match(line)
+            if not m:
+                continue
+            sys_s, mic_s = m.group(1), m.group(2)
+            with self._level_lock:
+                if sys_s is not None:
+                    self._system_level = float(sys_s)
+                if mic_s is not None:
+                    self._mic_level = float(mic_s)
+
+    @property
+    def mic_level(self) -> float:
+        with self._level_lock:
+            return self._mic_level
+
+    @property
+    def system_level(self) -> float:
+        with self._level_lock:
+            return self._system_level
+
+    @property
+    def has_mic(self) -> bool:
+        return self._has_mic
+
+    @property
+    def has_system(self) -> bool:
+        return self._has_system
 
     @property
     def silence_warning(self) -> bool:
@@ -145,6 +197,9 @@ class CoreAudioRecorder(AudioRecorder):
                 except subprocess.TimeoutExpired:
                     self._process.kill()
                     self._process.wait()
+        if self._stdout_thread is not None:
+            self._stdout_thread.join(timeout=1.0)
+            self._stdout_thread = None
         if self._process and self._process.stderr:
             stderr_output = self._process.stderr.read().decode(errors="replace")
             if stderr_output:

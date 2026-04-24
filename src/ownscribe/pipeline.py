@@ -15,6 +15,7 @@ from pathlib import Path
 
 import click
 
+from ownscribe.audio.meter import MeterRenderer
 from ownscribe.config import Config
 from ownscribe.progress import (
     DownloadProgressEvent,
@@ -194,29 +195,44 @@ def run_pipeline(config: Config) -> None:
         old_termios = termios.tcgetattr(sys.stdin)
         tty.setcbreak(sys.stdin.fileno())
 
+    is_stdout_tty = sys.stdout.isatty()
+    has_mic = getattr(recorder, "has_mic", False)
+    has_system = getattr(recorder, "has_system", False)
+    meter: MeterRenderer | None = None
+    if is_stdout_tty and (has_mic or has_system):
+        meter = MeterRenderer(width=30, show_mic=has_mic, show_system=has_system)
+    tick = 0.05 if meter is not None else 0.5
+
     warned_no_data = False
     try:
         while not stop_event and recorder.is_recording:
             elapsed = time.time() - start_time
             mins, secs = divmod(int(elapsed), 60)
             mute_indicator = "  [MIC MUTED]" if recorder.is_muted else ""
-            click.echo(
-                f"\r  Recording: {mins:02d}:{secs:02d}{mute_indicator}\033[K",
-                nl=False,
-            )
+            status = f"Recording: {mins:02d}:{secs:02d}{mute_indicator}"
+            if meter is not None:
+                meter.draw(
+                    mic=getattr(recorder, "mic_level", 0.0) if has_mic else None,
+                    system=getattr(recorder, "system_level", 0.0) if has_system else None,
+                    status=status,
+                )
+            else:
+                click.echo(f"\r  {status}\033[K", nl=False)
             if (
                 not warned_no_data
                 and elapsed >= 3
                 and audio_path.exists()
                 and audio_path.stat().st_size <= _WAV_HEADER_SIZE
             ):
+                if meter is not None:
+                    meter.teardown()
                 click.echo(
                     "\n\n  Warning: No audio data received yet.\n",
                     err=True,
                 )
                 warned_no_data = True
             if old_termios is not None:
-                readable, _, _ = select.select([sys.stdin], [], [], 0.5)
+                readable, _, _ = select.select([sys.stdin], [], [], tick)
                 if readable:
                     ch = sys.stdin.read(1)
                     if ch in ("m", "M"):
@@ -224,8 +240,10 @@ def run_pipeline(config: Config) -> None:
                     elif ch == "\x03":
                         stop_event = True
             else:
-                time.sleep(0.5)
+                time.sleep(tick)
     finally:
+        if meter is not None:
+            meter.teardown()
         if old_termios is not None:
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_termios)
         signal.signal(signal.SIGINT, original_handler)

@@ -34,6 +34,7 @@ class SoundDeviceRecorder(AudioRecorder):
         self._lock = threading.Lock()
         self._last_loud_time: float = 0.0
         self._timed_out: bool = False
+        self._last_peak: float = 0.0
 
     def is_available(self) -> bool:
         try:
@@ -60,9 +61,9 @@ class SoundDeviceRecorder(AudioRecorder):
                 if self._file is not None:
                     self._file.write(indata.copy())
 
-            # Silence tracking
+            peak = float(np.max(np.abs(indata)))
+            self._last_peak = peak
             if self._silence_timeout > 0:
-                peak = np.max(np.abs(indata))
                 if peak > _SILENCE_THRESHOLD:
                     self._last_loud_time = _time.monotonic()
                 elif _time.monotonic() - self._last_loud_time > self._silence_timeout:
@@ -88,6 +89,18 @@ class SoundDeviceRecorder(AudioRecorder):
     @property
     def silence_timed_out(self) -> bool:
         return self._timed_out
+
+    @property
+    def mic_level(self) -> float:
+        return self._last_peak
+
+    @property
+    def has_mic(self) -> bool:
+        return True
+
+    @property
+    def has_system(self) -> bool:
+        return False
 
     def stop(self) -> None:
         if self._stream is not None:
